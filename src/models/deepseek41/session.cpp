@@ -1890,7 +1890,7 @@ private:
         ops_->stage_ids(T, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         // it needs no routing: it runs while the host finds the routed experts' places
-        if (!fused_) return true;
+        if (!fused_ && !row_shared_) return true;
         return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
     }
 
@@ -1899,7 +1899,7 @@ private:
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1) {
         const size_t n = (size_t) g_.n_embd;
         dump("ffn_moe_out", il, pos, moe_out_, n * sizeof(float));
-        if (!fused_) {
+        if (!fused_ && !row_shared_) {
             if (!ops_->shared_expert(il, normed_, sh_out_, st, err_)) return false;
             dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
             add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
@@ -2417,6 +2417,7 @@ private:
             dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable()) &&
             !m_.loop_active();
         fused_ = graphs;
+        row_shared_ = !graphs && T > 1;   // an eager window rides the window ops, like a captured one
 
         // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
         const int from = take_row0(tokens[0], pos) ? 1 : 0;
@@ -2502,7 +2503,9 @@ private:
                 if (!enqueue_head(il, pos, token, st, false, T, true)) return false;
                 if (il == 0) engram_ask(false);
                 if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
-                if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
+                if (row_shared_) {
+                    if (!ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+                } else if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
                 if (!enqueue_tail(il, pos, st, T)) return false;
             } else {
                 if (!run_head(il, pos, token, tail_pending, T)) return false;
@@ -2566,7 +2569,9 @@ private:
             } solo_loop_reset{ops_};
             const auto run_dec_layer = [&](int il, bool allow_tap) -> bool {
                 if (!enqueue_head(il, pos, token, st, false, T, allow_tap)) return false;
-                if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err)) return false;
+                if (row_shared_) {
+                    if (!ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err)) return false;
+                } else if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err)) return false;
                 if (!enqueue_tail(il, pos, st, T)) return false;
                 return true;
             };
@@ -2929,6 +2934,7 @@ private:
     void* am_ws_ = nullptr;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
+    bool row_shared_ = false;   // this window's eager path computes the shared expert and sums it in the window routed call
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off
     std::shared_ptr<DsparkDrafter> drafter_;
