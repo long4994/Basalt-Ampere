@@ -132,13 +132,11 @@ public:
                 basalt::log::error("basalt deepseek41", "--loop-cd-omega must be finite");
                 return 2;
             }
-            // The looped decode path runs one token at a time (no CUDA graph variants, no speculative windows yet).
-            if (o.spec != 0 || o.suffix_draft > 0) {
-                if (o.spec_given || o.spec != 0)
-                    basalt::log::warn("basalt deepseek41", "--loop-adapter: speculative/draft windows off (single-token decode)");
-                o.spec = 0;
+            // The looped decode path takes verify windows; suffix drafting stays off (the suffix tree taps the
+            // last pass only, which is not wired here).
+            if (o.suffix_draft > 0) {
                 o.suffix_draft = 0;
-                o.spec_given = true;
+                basalt::log::warn("basalt deepseek41", "--loop-adapter: suffix drafting off");
             }
         }
         core::ModelFile file;

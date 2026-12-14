@@ -559,8 +559,6 @@ public:
         LossyWindow lossy(*this);
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
-        if (m_.loop_active() && r.row_tokens && r.n_tokens > 1)
-            return {model::Status::Error, "deepseek41: the loop adapter runs single-token decode (no verify windows)"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             std::string err;
@@ -1809,7 +1807,7 @@ private:
 
     // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
     // layer's tail. Everything here is capturable: positions are read from device memory.
-    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1) {
+    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1, bool allow_tap = true) {
         const size_t n = (size_t) g_.n_embd;
         if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
         if (with_prev_tail && engram_ahead(il)) {
@@ -1823,7 +1821,7 @@ private:
                 engram_apply(ekv_[k], (const float*) gw->ptr, nullptr, T, ea, x_, st);
             }
         }
-        if (drafter_) {
+        if (drafter_ && allow_tap) {
             const int slot = drafter_->feature_slot(il);
             if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
         }
@@ -2501,11 +2499,11 @@ private:
 
             // the later Engram layers' reads and the tier's bookkeeping (promotions that land) run while the first head does
             if (!graphs) {
-                if (!enqueue_head(il, pos, token, st, false)) return false;
+                if (!enqueue_head(il, pos, token, st, false, T, true)) return false;
                 if (il == 0) engram_ask(false);
                 if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
                 if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
-                if (!enqueue_tail(il, pos, st)) return false;
+                if (!enqueue_tail(il, pos, st, T)) return false;
             } else {
                 if (!run_head(il, pos, token, tail_pending, T)) return false;
                 if (il == 0) engram_ask(false);
@@ -2566,10 +2564,10 @@ private:
                 LayerOps* op;
                 ~SoloLoopReset() { op->set_loop_state(0, false); }
             } solo_loop_reset{ops_};
-            const auto run_dec_layer = [&](int il) -> bool {
-                if (!enqueue_head(il, pos, token, st, false)) return false;
+            const auto run_dec_layer = [&](int il, bool allow_tap) -> bool {
+                if (!enqueue_head(il, pos, token, st, false, T, allow_tap)) return false;
                 if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err)) return false;
-                if (!enqueue_tail(il, pos, st)) return false;
+                if (!enqueue_tail(il, pos, st, T)) return false;
                 return true;
             };
             for (int p = 0; p < n_passes; ++p) {
@@ -2585,8 +2583,9 @@ private:
                                             (size_t) T * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
                 }
                 ops_->set_loop_state(p, (p >= 1) || la.control());
+                const bool tap_pass = p == n_passes - 1;
                 for (int il = cs; il < ce; ++il)
-                    if (!run_dec_layer(il)) return false;
+                    if (!run_dec_layer(il, tap_pass)) return false;
             }
             ops_->set_loop_state(0, false);
             if (loop_prev_ && la.cd_active()) {
@@ -2597,7 +2596,7 @@ private:
             ops_->set_loop_state(0, (n_passes > 1) || la.control());
             tail_pending = false;
             for (int il = ce; il < g_.n_layers; ++il)
-                if (!run_dec_layer(il)) return false;
+                if (!run_dec_layer(il, true)) return false;
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
