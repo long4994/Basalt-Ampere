@@ -25,6 +25,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
@@ -68,7 +69,8 @@ struct WindowRows {
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
-          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
+          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr,
+          *loop_anchor = nullptr, *loop_prev = nullptr, *loop_anchor_pre = nullptr, *loop_entry_sc = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
     void *am_ws = nullptr, *q8 = nullptr, *vhead_scratch = nullptr;
     std::vector<float*> ekv;
@@ -285,6 +287,13 @@ public:
                 ok = ok && w->buf(vhs, kernels::q6k_vhead_scratch_bytes()) &&
                      cudaMemset(vhs, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess;
                 w->vhead_scratch = vhs;
+                if (ok && m_.loop_active()) {
+                    const DsLoopAdapter& la = *m_.loop_adapter();
+                    const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
+                    ok = w->buf(w->loop_anchor, 4 * n * B) && w->buf(w->loop_anchor_pre, kHcCoef * B) &&
+                         w->buf(w->loop_entry_sc, entry_f * B);
+                    if (ok && la.cd_active()) ok = w->buf(w->loop_prev, 4 * n * B);
+                }
             }
             for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
                 float* kv = nullptr;
@@ -328,6 +337,10 @@ public:
             am_ws_ = wr.am_ws;
             vhead_scratch_ = wr.vhead_scratch;
         }
+        loop_anchor_ = wr.loop_anchor;
+        loop_prev_ = wr.loop_prev;
+        loop_anchor_pre_ = wr.loop_anchor_pre;
+        loop_entry_sc_ = wr.loop_entry_sc;
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
             float* d = nullptr;
             ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess;
@@ -546,6 +559,8 @@ public:
         LossyWindow lossy(*this);
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+        if (m_.loop_active() && r.row_tokens && r.n_tokens > 1)
+            return {model::Status::Error, "deepseek41: the loop adapter runs single-token decode (no verify windows)"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             std::string err;
@@ -576,6 +591,8 @@ public:
             reopen_plan_ = 0;
         }
         in_prompt_ = r.more;
+        gen_pos0_ = r.pos + r.n_tokens;
+        think_end_pos_ = -1;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
@@ -685,6 +702,8 @@ public:
         if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
         whole_from_ = 0;
+        if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+        if (pos < gen_pos0_) gen_pos0_ = pos;
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         feat_n_ = 0;
         staged_ = false;
@@ -871,6 +890,8 @@ public:
     void end_prompt() override {
         in_prompt_ = false;
         reopen_plan_ = 0;
+        gen_pos0_ = (int64_t) hist_.size();
+        think_end_pos_ = -1;
         last_drawn_.drawn = false;
         has_sampling_ = false;
         if (prefill_) {
@@ -1060,6 +1081,8 @@ public:
         if ((int64_t) hist_.size() > keep) {
             hist_.resize((size_t) keep);
             if (keep < whole_from_) whole_from_ = 0;
+            if (keep < gen_pos0_) gen_pos0_ = keep;
+            if (think_end_pos_ >= 0 && keep <= think_end_pos_) think_end_pos_ = -1;
             feat_n_ = 0;
             staged_ = false;
             last_drawn_.drawn = false;
@@ -1920,12 +1943,54 @@ private:
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
 
+    void note_decode_tokens(const int32_t* tokens, int T, int64_t pos) {
+        if (!m_.loop_active()) return;
+        const int32_t te = m_.loop_adapter()->think_end_id();
+        if (te < 0) return;
+        if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+        if (think_end_pos_ < 0) {
+            for (int t = 0; t < T; ++t) {
+                if (pos + t >= gen_pos0_ && tokens[t] == te) {
+                    think_end_pos_ = pos + t;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool apply_loop_cd_rows(float* x_rows, const float* prev_rows, int T, int64_t pos, cudaStream_t st) {
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const size_t n = (size_t) g_.n_embd;
+        const auto row_omega = [&](int t) {
+            const int64_t p = pos + t;
+            const int64_t gen = std::max<int64_t>(0, p - gen_pos0_);
+            const bool after_think = think_end_pos_ >= 0 && p >= think_end_pos_;
+            return la.effective_cd_omega(gen, after_think);
+        };
+        const float w0 = row_omega(0);
+        bool uniform = true;
+        for (int t = 1; t < T; ++t)
+            if (row_omega(t) != w0) { uniform = false; break; }
+        if (uniform) {
+            if (w0 == 0.0f) return true;
+            return ds41_loop_cd(x_rows, prev_rows, w0, T, kHcMult, (int) n, x_rows, st);
+        }
+        for (int t = 0; t < T; ++t) {
+            const float wt = row_omega(t);
+            if (wt == 0.0f) continue;
+            const size_t off = (size_t) t * kHcMult * n;
+            if (!ds41_loop_cd(x_rows + off, prev_rows + off, wt, 1, kHcMult, (int) n, x_rows + off, st)) return false;
+        }
+        return true;
+    }
+
     // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
     // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err) {
         const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
-                             (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+                             (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable())) &&
+                             !m_.loop_active();
         const int wmax = can_win ? kMaxWindow : 1;
         for (int i = 0; i < n;) {
             const int w = std::min(wmax, n - i);
@@ -1955,7 +2020,12 @@ private:
         if (pos == 0) {
             whole_from_ = 0;
             kv_valid_ = 0;
+            gen_pos0_ = 0;
+            think_end_pos_ = -1;
             has_sampling_ = false;
+        } else {
+            if (think_end_pos_ >= 0 && pos <= think_end_pos_) think_end_pos_ = -1;
+            if (pos < gen_pos0_) gen_pos0_ = pos;
         }
         if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
         for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
@@ -2035,9 +2105,8 @@ private:
         std::string err;
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
         const int32_t* wpos[2] = {nullptr, nullptr};
-        for (int il = il_lo; il < il_hi; ++il) {
-            const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
-            if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
+        const auto run_batch_layer = [&](int il, bool expand, bool allow_tap, bool first_pass = true) -> bool {
+            if (allow_cross_stage && split_ && il == xcut_ && card_ != head_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
                 hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
                 if (!hand_off_rows(R)) return false;
                 if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
@@ -2065,7 +2134,7 @@ private:
                     engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
                 }
             }
-            if (drafter_) {
+            if (drafter_ && allow_tap) {
                 // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
                 // last window's taps to have crossed the cut
                 if (il == feat_first_on_[(size_t) card]) {
@@ -2129,8 +2198,8 @@ private:
             ops_->stage_ids(R, ids_, st);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
-            if (drafter_ && il == feat_last_) {
+            if (il == 0 || (split_ && il == xcut_ && first_pass)) ops_->begin_token(v.reqs[0].pos, R);
+            if (drafter_ && allow_tap && il == feat_last_) {
                 // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
                 // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
                 Session* s = seg(v.n - 1);
@@ -2151,7 +2220,81 @@ private:
                 }
             }
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+            return true;
+        };
+
+        if (!m_.loop_active() || il_hi <= m_.loop_adapter()->core_start()) {
+            for (int il = il_lo; il < il_hi; ++il) {
+                const bool expand = il > 0 && !(split_ && il == xcut_);
+                if (!run_batch_layer(il, expand, true)) return false;
+            }
+            return true;
         }
+
+        const DsLoopAdapter& la = *m_.loop_adapter();
+        const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+        for (int il = il_lo; il < cs; ++il) {
+            const bool expand = il > 0 && !(split_ && il == xcut_);
+            if (!run_batch_layer(il, expand, true)) return false;
+        }
+        if (split_ && cs == xcut_) {
+            if (allow_cross_stage) {
+                hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+                if (!hand_off_rows(R)) return false;
+                if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+                set_card(head_);
+                st = stream_;
+                if (lossy_) lossy_->publish_held(stream_);
+                if (drafter_ && drafter_card_ == head_)
+                    for (int i = 0; i < v.n; ++i)
+                        if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+            }
+        } else {
+            // Materialize prelude's last layer expansion into x_ before saving anchor.
+            hc_post(ffn_sum_, x2_, coef_f_[(cs - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        }
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) R * kHcMult * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) R * kHcCoef * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_));
+        const auto set_batch_loop = [&](int pass, bool lora_on) {
+            ops_->set_loop_state(pass, lora_on);
+            for (int i = 0; i < v.n; ++i) seg(i)->op_[(size_t) head_]->set_loop_state(pass, lora_on);
+        };
+        struct BatchLoopReset {
+            decltype(set_batch_loop)& fn;
+            ~BatchLoopReset() { fn(0, false); }
+        } batch_loop_reset{set_batch_loop};
+
+        for (int p = 0; p < n_passes; ++p) {
+            if (p >= 1) {
+                if (loop_prev_ && p == n_passes - 1)
+                    DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) R * kHcMult * n * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream_));
+                const DsEntryWeights* ew = la.entry_for_pass(p);
+                if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                             R, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                    return fail("deepseek41: batch loop entry_apply failed");
+                DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_, (size_t) R * kHcCoef * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+            }
+            set_batch_loop(p, (p >= 1) || la.control());
+            const bool last_pass = (p == n_passes - 1);
+            for (int il = cs; il < ce; ++il)
+                if (!run_batch_layer(il, il > cs, last_pass, p == 0)) return false;
+            hc_post(ffn_sum_, x2_, coef_f_[(ce - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        }
+        set_batch_loop(0, false);
+        if (loop_prev_ && la.cd_active()) {
+            for (int i = 0; i < v.n; ++i) {
+                seg(i)->note_decode_tokens(v.reqs[i].tokens, rows(i), v.reqs[i].pos);
+                const size_t off = (size_t) row0(i) * kHcMult * n;
+                if (!seg(i)->apply_loop_cd_rows(x_ + off, loop_prev_ + off, rows(i), v.reqs[i].pos, stream_))
+                    return fail("deepseek41: batch loop_cd failed");
+            }
+        }
+        set_batch_loop(0, (n_passes > 1) || la.control());
+        for (int il = ce; il < il_hi; ++il)
+            if (!run_batch_layer(il, il > ce, true)) return false;
         return true;
     }
 
@@ -2209,7 +2352,8 @@ private:
         set_card(0);
         if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
         void* st = stream_;
-        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (!m_.loop_active() || m_.loop_adapter()->core_end() < g_.n_layers)
+            hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
@@ -2237,7 +2381,8 @@ private:
         if (!hand_off_in(R)) return false;
         if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
         void* st = stream_;
-        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (!m_.loop_active() || m_.loop_adapter()->core_end() < g_.n_layers)
+            hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
@@ -2271,7 +2416,8 @@ private:
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
         if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
         const bool graphs =
-            dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
+            dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable()) &&
+            !m_.loop_active();
         fused_ = graphs;
 
         // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
@@ -2308,7 +2454,8 @@ private:
         const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
         const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
-        for (int il = 0; il < g_.n_layers; ++il) {
+        const int prelude_end = m_.loop_active() ? m_.loop_adapter()->core_start() : g_.n_layers;
+        for (int il = 0; il < prelude_end; ++il) {
             const int card_run = m_.card_of(il);   // the card current runs this layer
             if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
                 if (tail_pending) {
@@ -2395,6 +2542,62 @@ private:
                            : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
                     return false;
             }
+        }
+        if (m_.loop_active()) {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+            if (tail_pending) {
+                if (!run_tail(cs - 1, pos, T)) return false;
+                tail_pending = false;
+            }
+            if (split_ && cs == xcut_) {
+                if (!hand_off_rows(T)) return false;
+                if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+                set_card(head_);
+                st = stream_;
+                ops_->begin_token(pos, T);
+                if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
+            }
+            DS_CUDA(cudaMemcpyAsync(loop_anchor_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            DS_CUDA(cudaMemcpyAsync(loop_anchor_pre_, coef_f_[(cs - 1) & 1], (size_t) T * kHcCoef * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_));
+            struct SoloLoopReset {
+                LayerOps* op;
+                ~SoloLoopReset() { op->set_loop_state(0, false); }
+            } solo_loop_reset{ops_};
+            const auto run_dec_layer = [&](int il) -> bool {
+                if (!enqueue_head(il, pos, token, st, false)) return false;
+                if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err)) return false;
+                if (!enqueue_tail(il, pos, st)) return false;
+                return true;
+            };
+            for (int p = 0; p < n_passes; ++p) {
+                if (p >= 1) {
+                    if (loop_prev_ && p == n_passes - 1)
+                        DS_CUDA(cudaMemcpyAsync(loop_prev_, x_, (size_t) T * kHcMult * n * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, stream_));
+                    const DsEntryWeights* ew = la.entry_for_pass(p);
+                    if (!ew || !ds41_entry_apply(loop_anchor_, x_, ew->gs, ew->gm, ew->a, ew->b, ew->rank, ew->is_zero,
+                                                 T, kHcMult, (int) n, x_, loop_entry_sc_, stream_))
+                        return fail("deepseek41: decode loop entry_apply failed");
+                    DS_CUDA(cudaMemcpyAsync(coef_f_[(cs - 1) & 1], loop_anchor_pre_,
+                                            (size_t) T * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                }
+                ops_->set_loop_state(p, (p >= 1) || la.control());
+                for (int il = cs; il < ce; ++il)
+                    if (!run_dec_layer(il)) return false;
+            }
+            ops_->set_loop_state(0, false);
+            if (loop_prev_ && la.cd_active()) {
+                note_decode_tokens(tokens, T, pos);
+                if (!apply_loop_cd_rows(x_, loop_prev_, T, pos, stream_))
+                    return fail("deepseek41: decode loop_cd failed");
+            }
+            ops_->set_loop_state(0, (n_passes > 1) || la.control());
+            tail_pending = false;
+            for (int il = ce; il < g_.n_layers; ++il)
+                if (!run_dec_layer(il)) return false;
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
@@ -2688,10 +2891,13 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    int64_t gen_pos0_ = 0;     ///< position where current turn's generation began (for LoopCD decay schedule)
+    int64_t think_end_pos_ = -1; ///< first position where "</think>" was seen in current turn (-1 = still thinking / unseen)
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
-          *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
+          *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr,
+          *loop_anchor_ = nullptr, *loop_prev_ = nullptr, *loop_anchor_pre_ = nullptr, *loop_entry_sc_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
     void* vhead_scratch_ = nullptr;   // shared on head_ card (WindowRows): two-stage Q6_K head histogram/thresholds
     void* head_q8_ = nullptr;         // this session's quantized head inputs (head_ card), for lazy exact fallback

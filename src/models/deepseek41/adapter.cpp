@@ -19,6 +19,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -90,6 +91,9 @@ public:
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
         else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
+        else if (a == "--loop-adapter") o.loop_adapter = args.next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(args.next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = (float) std::atof(args.next("--loop-cd-omega"));
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
@@ -117,6 +121,25 @@ public:
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
+        }
+        if (!o.loop_adapter.empty()) {
+            if (o.loop_passes == 0) o.loop_passes = 2;
+            if (o.loop_passes < 1 || o.loop_passes > 16) {
+                basalt::log::error("basalt deepseek41", "--loop-passes %d: expected 1..16", o.loop_passes);
+                return 2;
+            }
+            if (!std::isfinite(o.loop_cd_omega)) {
+                basalt::log::error("basalt deepseek41", "--loop-cd-omega must be finite");
+                return 2;
+            }
+            // The looped decode path runs one token at a time (no CUDA graph variants, no speculative windows yet).
+            if (o.spec != 0 || o.suffix_draft > 0) {
+                if (o.spec_given || o.spec != 0)
+                    basalt::log::warn("basalt deepseek41", "--loop-adapter: speculative/draft windows off (single-token decode)");
+                o.spec = 0;
+                o.suffix_draft = 0;
+                o.spec_given = true;
+            }
         }
         core::ModelFile file;
         std::string err;
